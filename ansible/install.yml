@@ -16,14 +16,22 @@
     - name: Set hostname
       ansible.builtin.hostname:
         name: "{{ mongo_hostname }}"
-    - name: Resolve every replica member by its private address
+    # The seed sets cloud-init manage_etc_hosts, which rebuilds /etc/hosts from
+    # its template on every boot (for example the ZFS kernel reboot). Put the
+    # replica members in the template too so they survive reboots.
+    - name: Find cloud-init's hosts template
+      ansible.builtin.stat:
+        path: /etc/cloud/templates/hosts.redhat.tmpl
+      register: hosts_template
+    - name: Resolve every replica member by its private address, now and after reboots
       ansible.builtin.blockinfile:
-        path: /etc/hosts
+        path: "{{ item }}"
         marker: "# {mark} JENKINS MONGODB LAB"
         block: |
           {% for node in groups['mongodb'] %}
           {{ hostvars[node].private_ip }} {{ hostvars[node].mongo_hostname }} {{ node }}
           {% endfor %}
+      loop: "{{ ['/etc/hosts'] + (['/etc/cloud/templates/hosts.redhat.tmpl'] if hosts_template.stat.exists else []) }}"
     - name: Gather OS and kernel information
       ansible.builtin.setup:
         gather_subset: [min]

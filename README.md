@@ -11,15 +11,17 @@ A separate local project for Rob's existing Linux Jenkins VM on a Windows Hyper-
 - An existing external Hyper-V switch and your router's DHCP service. Fixed configurable virtual MAC addresses allow DHCP reservations. The project does not create/alter host switches or reboot the Windows host.
 - A verified Rocky 9 GenericCloud **Base** QCOW2 converted once to a standalone VHDX. The template is copied for each node and is never booted/modified by the pipeline.
 - Per-node cloud-init ISO: DHCP by MAC, public SSH key and a sudo-enabled guest account. No MongoDB secrets go into the image or ISO.
-- Default VMs `mongo-hv-mongo1`, `mongo-hv-mongo2`, `mongo-hv-mongo3`, each 2 vCPU / 4 GiB fixed RAM / 40 GiB dynamic VHDX. Total 12 GiB guest RAM and up to 120 GiB virtual disk capacity, plus Windows/Jenkins/template space. No physical resources have been checked on your host.
-- MongoDB RPM repository, stock Rocky 9 / 5.14 kernel preflight, persistent keyfile authentication, official SELinux policy. No kernel/GRUB changes. OS upgrades and image refreshes are deliberate separate work.
+- Default VMs `mongo-hv-mongo1`, `mongo-hv-mongo2`, `mongo-hv-mongo3`, each 2 vCPU / 4 GiB fixed RAM / 40 GiB dynamic OS VHDX plus a 20 GiB dynamic data VHDX (`data_disk_gb`). Total 12 GiB guest RAM and up to 180 GiB virtual disk capacity, plus Windows/Jenkins/template space. No physical resources have been checked on your host.
+- MongoDB data on **ZFS**: each node's blank `data.vhdx` becomes pool `mongodata`, dataset `mongodata/data` mounted at **`/mnt/data`** (`dbPath`). See [ZFS data storage](#zfs-data-storage).
+- Root SSH login with a per-node random password, printed with each node's IP address at the end of APPLY. See [Root SSH access](#root-ssh-access).
+- MongoDB RPM repository, stock Rocky 9 / 5.14 kernel preflight, persistent keyfile authentication, official SELinux policy. No GRUB changes. Installing the OpenZFS kmod may pull in a newer Rocky 9 (5.14) kernel; the node then reboots once. Other OS upgrades and image refreshes are deliberate separate work.
 
 ## Jenkins actions
 
 | Action | Behaviour |
 | --- | --- |
 | PLAN | Read host/template/VM configuration and produce archived `build/plan.txt`; creates no VMs |
-| APPLY | Review plan → create/start owned VMs → discover DHCP → configure MongoDB → verify a write on all three members |
+| APPLY | Review plan → create/start owned VMs → discover DHCP → ZFS data pool → configure MongoDB → verify a write on all three members → enable root SSH → print IP/username/password per node |
 | DESTROY | Review plan → power off/delete the three owned lab VMs and their node directories/data disks |
 
 PLAN defaults to the APPLY intent. The saved plan is rechecked on Windows before execution; a changed VM ID/state/configuration requires a fresh plan. Identical APPLY runs keep existing VMs and data. Hardware/template/user/public-key changes fail instead of automatically rebuilding a populated set. Use an explicit reviewed DESTROY/rebuild for this disposable lab after exporting any data you want.
@@ -54,7 +56,44 @@ APPLY runs `ansible/repair_bootstrap.yml` after address discovery and before the
 
 If cloud-init still records only the diagnosed `scripts_user`/`runcmd` error, the helper backs up the original script/status under `/var/lib/mongodb-hyperv-bootstrap-backups`, verifies the repaired script, resets only that stale final-stage record and reruns/verifies cloud-final. It refuses unrelated stage errors, unknown runcmd contents, or other executable user scripts. Healthy repaired nodes are skipped on later builds. It does not clean cloud-init, reset users/keys, reboot or recreate the VMs.
 
-Existing VMs are repaired over SSH; changing the future seed does not require a VM rebuild. The Windows management script is unchanged in this update, so it does not need reinstalling. See [docs/BOOTSTRAP_FIX.md](docs/BOOTSTRAP_FIX.md).
+Existing VMs are repaired over SSH; changing the future seed does not require a VM rebuild. See [docs/BOOTSTRAP_FIX.md](docs/BOOTSTRAP_FIX.md).
+
+## ZFS data storage
+
+Hyper-V attaches a blank dynamic `data.vhdx` (SCSI 0:1, `data_disk_gb`, default 20) to every new VM. `ansible/zfs.yml` (imported by `install.yml`, one node at a time):
+
+- installs the OpenZFS EL9 release package (pinned by SHA-256), switches to the prebuilt **kmod** repo (no DKMS/compiler) and installs `kmod-zfs` + `zfs`. If the module does not load because DNF pulled in a newer kernel, it reboots that node once;
+- caps the ZFS ARC at 1 GiB beside MongoDB's 1 GiB WiredTiger cache;
+- finds exactly one blank, unpartitioned, unformatted disk of exactly `data_disk_gb` GiB (otherwise it stops and changes nothing) and runs `zpool create` without `-f` on its `/dev/disk/by-id` path: `ashift=12`, `compression=lz4`, `atime=off`, `xattr=sa`;
+- creates `mongodata/data` with `recordsize=16K`, mounted at `/mnt/data`, owned by `mongod`, SELinux type `mongod_var_lib_t`;
+- adds a `mongod` systemd drop-in so MongoDB starts after `zfs-mount.service` and refuses to start if `/mnt/data` is not mounted (so it never creates an empty database on the root disk).
+
+The MongoDB keyfile stays at `/var/lib/mongo/internal-auth/keyfile`; logs stay in `/var/log/mongodb`. Reruns import/reuse the existing pool and dataset.
+
+**Secure Boot is now off on new VMs**, because the OpenZFS kmod is not signed with a key that Rocky's shim trusts and Secure Boot would refuse to load it.
+
+**Existing VMs must be rebuilt.** The node configuration hash now includes the data disk and Secure Boot setting, so APPLY against VMs created before this change stops with "Configuration changed". Export any data you need, run a reviewed DESTROY, then APPLY. Reinstall `windows/Manage-Lab.ps1` with `windows/Install-Host.ps1` first.
+
+Check a node with `zpool status mongodata`, `zfs list -o name,used,avail,compressratio,mountpoint` and `findmnt /mnt/data`.
+
+## Root SSH access
+
+`ansible/root_access.yml` runs after MongoDB is verified:
+
+- generates a 24-character random password per node on the Jenkins VM in `/var/lib/jenkins/mongodb-hyperv/root-passwords/<node>` (directory `0700`, files `0600`; beside `lab.json`). Later builds reuse it, and the root password is only reset when it differs;
+- adds `/etc/ssh/sshd_config.d/00-mongodb-lab-root.conf` with `PermitRootLogin yes` and `PasswordAuthentication yes`. It sorts before cloud-init's `50-cloud-init.conf`, so it takes effect; `sshd -T` confirms it before sshd reloads.
+
+The final **Access details** stage (`python3 scripts/lab.py access`) prints a table in the Jenkins console:
+
+```
+MongoDB lab: root SSH access
+
+NODE    IP ADDRESS     USERNAME  PASSWORD
+------  -------------  --------  ------------------------
+mongo1  192.168.1.101  root      ...
+```
+
+Anyone who can read this job's console log can read these passwords, and up to 10 builds are kept. Password SSH for root is for this trusted home LAN only; do not port-forward SSH to these VMs. To rotate a password, delete its file on the Jenkins VM and run APPLY again. DESTROY does not delete the password files, so a rebuilt node keeps its previous root password.
 
 ## MongoDB credentials and verification
 
@@ -81,7 +120,7 @@ mongosh --host 127.0.0.1 --username labadmin --authenticationDatabase admin --pa
 
 Use `db.hello()` and `rs.status()` inside mongosh. From the Linux runner, also use its dedicated `guest_known_hosts` options if checking the same host keys as Jenkins.
 
-If DHCP discovery fails, use the Hyper-V console and inspect `cloud-init status --long`, `journalctl -u hypervkvpd`, `ip -4 addr`, and router leases. If SSH works but configuration fails, inspect `journalctl -u mongod` and `/var/log/mongodb/mongod.log`.
+If DHCP discovery fails, use the Hyper-V console and inspect `cloud-init status --long`, `journalctl -u hypervkvpd`, `ip -4 addr`, and router leases. If SSH works but configuration fails, inspect `journalctl -u mongod` and `/var/log/mongodb/mongod.log`. For storage problems check `findmnt /mnt/data`, `zpool status`, `journalctl -u zfs-mount` and `ausearch -m AVC -c mongod` (SELinux denials, also printed automatically if mongod does not start).
 
 For an incomplete creation, markers are written before disk/VM operations. The next APPLY refuses to improvise a recovery. Review the files and run a new DESTROY plan to remove the owned partial node(s), then APPLY. Ownership mismatches, unrelated attached disks, directory junctions or missing markers deliberately stop cleanup and require manual inspection. Do not erase markers to bypass a check. Failed transfers can leave public-key-only ISOs in `C:\ProgramData\MongoHyperVLab\incoming`; after confirming no job is running, these staging subdirectories can be removed manually. Template and marker backups are your responsibility.
 

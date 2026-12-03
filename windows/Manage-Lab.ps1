@@ -37,7 +37,8 @@ function Desired([string]$Node) {
     return [ordered]@{
         lab_id=$LabId; node=$Node; vm_name="mongo-hv-$Node"; mac=$script:Cfg.macs.$Node
         switch=$script:Cfg.vm_switch; memory_mb=[int]$script:Cfg.memory_mb; vcpus=[int]$script:Cfg.vcpus
-        disk_gb=[int]$script:Cfg.disk_gb; template=$script:Cfg.template_vhdx
+        disk_gb=[int]$script:Cfg.disk_gb; data_disk_gb=[int]$script:Cfg.data_disk_gb; secure_boot=$false
+        template=$script:Cfg.template_vhdx
         template_bytes=$script:Template.Length; template_modified=$script:Template.LastWriteTimeUtc.ToString('o')
         guest_public_key_sha256=(Hash-Text $script:Request.public_key)
         guest_user=$script:Cfg.guest_user; protocol=1
@@ -48,9 +49,11 @@ function Assert-Owned([string]$Node, $Vm, $Record) {
     if ($Vm.Notes -ne "$LabId/$Node") { throw "VM notes mismatch: $($Vm.Name); refusing to touch it" }
     if ($Record.vm_id -and $Record.vm_id -ne $Vm.Id.ToString()) { throw "VM ID mismatch: $($Vm.Name)" }
     if (-not $Record.vm_id -and $Record.phase -ne 'creating') { throw 'Missing recorded VM ID' }
-    $disk = Join-Path (Join-Path $script:VmRoot $Node) 'disk.vhdx'
-    $attached = @(Get-VMHardDiskDrive -VM $Vm)
-    if ($attached.Count -ne 1 -or $attached[0].Path -ne $disk) { throw "Unexpected disks attached to $($Vm.Name)" }
+    # Only the owned OS disk and (once attached) the owned ZFS data disk are allowed.
+    $dir = Join-Path $script:VmRoot $Node
+    $owned = @((Join-Path $dir 'disk.vhdx'), (Join-Path $dir 'data.vhdx'))
+    $attached = @(Get-VMHardDiskDrive -VM $Vm | ForEach-Object { $_.Path })
+    if ($attached.Count -lt 1 -or $attached.Count -gt 2 -or $attached[0] -ne $owned[0] -or @($attached | Where-Object { $_ -notin $owned }).Count) { throw "Unexpected disks attached to $($Vm.Name)" }
 }
 function Plan-Lab([string]$Intent) {
     $rows = @()
@@ -108,7 +111,7 @@ try {
     foreach ($node in $NodeNames) {
         if ($Cfg.macs.$node -notmatch '^00155D[0-9A-F]{6}$') { throw 'Use twelve uppercase hex digits in the Hyper-V MAC range 00155D' }
     }
-    if ([int]$Cfg.memory_mb -lt 2048 -or [int]$Cfg.memory_mb -gt 65536 -or [int]$Cfg.vcpus -lt 1 -or [int]$Cfg.vcpus -gt 16 -or [int]$Cfg.disk_gb -lt 20 -or [int]$Cfg.disk_gb -gt 2048) { throw 'VM sizing outside supported lab bounds' }
+    if ([int]$Cfg.memory_mb -lt 2048 -or [int]$Cfg.memory_mb -gt 65536 -or [int]$Cfg.vcpus -lt 1 -or [int]$Cfg.vcpus -gt 16 -or [int]$Cfg.disk_gb -lt 20 -or [int]$Cfg.disk_gb -gt 2048 -or [int]$Cfg.data_disk_gb -lt 10 -or [int]$Cfg.data_disk_gb -gt 2048) { throw 'VM sizing outside supported lab bounds' }
     $rootMarker = Join-Path $VmRoot '.lab-owner.json'
     if (Test-Path -LiteralPath $VmRoot) {
         if (Test-Path -LiteralPath $rootMarker) {
@@ -180,6 +183,9 @@ try {
                     if ($diskInfo.Size -lt ([long]$Cfg.disk_gb * 1GB)) { Resize-VHD -Path $disk -SizeBytes ([long]$Cfg.disk_gb * 1GB) }
                     $seedPath = Join-Path $dir 'seed.iso'
                     Copy-Item -LiteralPath (Join-Path $stagePath "$node.iso") -Destination $seedPath
+                    # Blank dynamic disk for the guest ZFS pool that holds MongoDB data (/mnt/data).
+                    $dataDisk = Join-Path $dir 'data.vhdx'
+                    New-VHD -Path $dataDisk -SizeBytes ([long]$Cfg.data_disk_gb * 1GB) -Dynamic | Out-Null
                     $vm = New-VM -Name $row.vm_name -Generation 2 -MemoryStartupBytes ([long]$Cfg.memory_mb * 1MB) -VHDPath $disk -Path $dir -SwitchName $Cfg.vm_switch
                     Set-VM -VM $vm -Notes "$LabId/$node" -AutomaticStartAction Start -AutomaticStopAction ShutDown
                     $record.vm_id = $vm.Id.ToString()
@@ -187,7 +193,10 @@ try {
                     Set-VMProcessor -VM $vm -Count ([int]$Cfg.vcpus)
                     Set-VMMemory -VM $vm -DynamicMemoryEnabled $false
                     Get-VMNetworkAdapter -VM $vm | Set-VMNetworkAdapter -StaticMacAddress $Cfg.macs.$node
-                    Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority -FirstBootDevice (Get-VMHardDiskDrive -VM $vm)
+                    $osDrive = Get-VMHardDiskDrive -VM $vm | Where-Object { $_.Path -eq $disk }
+                    # Secure Boot is off: the OpenZFS kmod is not signed by a key the Rocky shim trusts.
+                    Set-VMFirmware -VM $vm -EnableSecureBoot Off -FirstBootDevice $osDrive
+                    Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 1 -Path $dataDisk
                     Add-VMDvdDrive -VM $vm -Path $seedPath
                     Start-VM -VM $vm
                     $record.phase = 'ready'

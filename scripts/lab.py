@@ -19,10 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 NODES = ('mongo1', 'mongo2', 'mongo3')
 WINDOWS_SCRIPT = 'C:/ProgramData/MongoHyperVLab/Manage-Lab.ps1'
 WINDOWS_STAGING = 'C:/ProgramData/MongoHyperVLab/incoming'
+DEFAULT_DATA_DISK_GB = 20
+ROOT_USER = 'root'
 
 
 def read_config(path):
     config = json.loads(Path(path).read_text())
+    # Optional so existing lab.json files keep working; size of the ZFS data disk.
+    config.setdefault('data_disk_gb', DEFAULT_DATA_DISK_GB)
     for key in ('hyperv_host', 'hyperv_user', 'hyperv_port', 'host_ssh_key', 'host_known_hosts',
                 'guest_ssh_key', 'guest_known_hosts', 'guest_user', 'address_network',
                 'address_overrides', 'vm_switch', 'vm_root', 'template_vhdx',
@@ -42,7 +46,8 @@ def read_config(path):
         raise ValueError('MACs must be distinct uppercase Hyper-V addresses: 00155D + six hex digits')
     if not isinstance(config['hyperv_port'], int) or not 1 <= config['hyperv_port'] <= 65535:
         raise ValueError('Invalid Windows SSH port')
-    for key, low, high in (('memory_mb', 2048, 65536), ('vcpus', 1, 16), ('disk_gb', 20, 2048)):
+    for key, low, high in (('memory_mb', 2048, 65536), ('vcpus', 1, 16), ('disk_gb', 20, 2048),
+                           ('data_disk_gb', 10, 2048)):
         if type(config[key]) is not int or not low <= config[key] <= high:
             raise ValueError(f'Invalid {key}')
     for key in ('vm_root', 'template_vhdx'):
@@ -78,7 +83,7 @@ def public_key(config):
 
 def host_config(config):
     return {key: config[key] for key in ('vm_switch', 'vm_root', 'template_vhdx',
-            'memory_mb', 'vcpus', 'disk_gb', 'macs', 'guest_user')}
+            'memory_mb', 'vcpus', 'disk_gb', 'data_disk_gb', 'macs', 'guest_user')}
 
 
 def request(config, action, **fields):
@@ -252,9 +257,39 @@ def with_arp_fallback(config, status, text):
     return merged
 
 
-def inventory(config, nodes):
+def root_password_dir(config_path):
+    """Per-node root passwords live beside lab.json on the Jenkins controller (mode 0700)."""
+    return Path(config_path).absolute().parent / 'root-passwords'
+
+
+def read_root_password(directory, node):
+    path = Path(directory) / node
+    if not path.is_file():
+        raise RuntimeError(f'No root password recorded for {node} at {path}. Run ansible/root_access.yml first.')
+    # The Ansible password lookup stores plain text, optionally followed by " salt=...".
+    password = path.read_text().strip().split(' salt=', 1)[0]
+    if not password:
+        raise RuntimeError(f'Empty root password file for {node}: {path}')
+    return password
+
+
+def access_report(nodes, directory):
+    rows = [(node, nodes[node]['private_ip'], ROOT_USER, read_root_password(directory, node)) for node in NODES]
+    widths = [max(len(header), *(len(row[i]) for row in rows))
+              for i, header in enumerate(('NODE', 'IP ADDRESS', 'USERNAME', 'PASSWORD'))]
+    line = lambda values: '  '.join(value.ljust(width) for value, width in zip(values, widths)).rstrip()
+    out = ['MongoDB lab: root SSH access', '', line(('NODE', 'IP ADDRESS', 'USERNAME', 'PASSWORD')),
+           line(tuple('-' * w for w in widths))]
+    out += [line(row) for row in rows]
+    out += ['', 'Example: ssh ' + ROOT_USER + '@' + rows[0][1]]
+    return '\n'.join(out) + '\n'
+
+
+def inventory(config, nodes, password_dir=None):
     return {'all': {'vars': {
         'ansible_user': config['guest_user'], 'ansible_ssh_private_key_file': config['guest_ssh_key'],
+        'data_disk_bytes': config['data_disk_gb'] * 1024 ** 3,
+        'root_password_dir': str(password_dir or '/var/lib/jenkins/mongodb-hyperv/root-passwords'),
         # Nodes are a disposable lab; initial guest identity uses TOFU. The Windows host is pre-verified.
         'ansible_ssh_common_args': '-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=' + shlex.quote(config['guest_known_hosts']),
     }, 'children': {'mongodb': {'hosts': {node: {
@@ -280,6 +315,7 @@ def main():
     plan_parser.add_argument('--intent', choices=['APPLY', 'DESTROY'], default='APPLY')
     sub.add_parser('execute')
     sub.add_parser('discover')
+    sub.add_parser('access')
     args = parser.parse_args()
     config = read_config(args.config)
     build = ROOT / 'build'
@@ -290,6 +326,9 @@ def main():
         text = print_plan(result)
         (build / 'plan.txt').write_text(text)
         print(text)
+    elif args.command == 'access':
+        nodes = json.loads((build / 'nodes.json').read_text())
+        print(access_report(nodes, root_password_dir(args.config)), end='')
     elif args.command == 'execute':
         plan = json.loads((build / 'plan.json').read_text())
         intent = plan['plan']['intent']
@@ -348,7 +387,7 @@ def main():
                 subprocess.run(['ssh-keygen', '-R', nodes[row['node']]['private_ip'], '-f', str(known)],
                                check=True, capture_output=True, text=True)
         (build / 'nodes.json').write_text(json.dumps(nodes, indent=2) + '\n')
-        (build / 'inventory.json').write_text(json.dumps(inventory(config, nodes), indent=2) + '\n')
+        (build / 'inventory.json').write_text(json.dumps(inventory(config, nodes, root_password_dir(args.config)), indent=2) + '\n')
         lines = [f"{node}: {nodes[node]['private_ip']} / {nodes[node]['hostname']} / MAC {nodes[node]['mac']}" for node in NODES]
         (build / 'nodes.txt').write_text('\n'.join(lines) + '\n')
         print('\n'.join(lines))

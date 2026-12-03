@@ -1,6 +1,7 @@
 # Managed by Ansible: MongoDB 8.0 lab
 storage:
-  dbPath: /var/lib/mongo
+  # ZFS dataset mongodata/data
+  dbPath: /mnt/data
   wiredTiger:
     engineConfig:
       cacheSizeGB: 1

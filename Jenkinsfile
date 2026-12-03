@@ -29,6 +29,7 @@ pipeline {
                     "$ANSIBLE" -i localhost, ansible/repair_bootstrap.yml --syntax-check
                     "$ANSIBLE" -i localhost, ansible/install.yml --syntax-check
                     "$ANSIBLE" -i localhost, ansible/configure.yml --syntax-check
+                    "$ANSIBLE" -i localhost, ansible/root_access.yml --syntax-check
                 '''
             }
         }
@@ -84,6 +85,17 @@ pipeline {
                     '''
                 }
                 echo 'Verified: one primary, two secondaries, and a build probe replicated to all three.'
+            }
+        }
+        stage('Enable root SSH login') {
+            when { expression { params.ACTION == 'APPLY' } }
+            steps { sh '"$ANSIBLE" -i build/inventory.json ansible/root_access.yml' }
+        }
+        stage('Access details') {
+            when { expression { params.ACTION == 'APPLY' } }
+            steps {
+                // Prints each node's IP address, username and root password to the console log.
+                sh 'set +x; python3 scripts/lab.py access'
             }
         }
     }

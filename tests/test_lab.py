@@ -103,6 +103,44 @@ class LabTest(unittest.TestCase):
         self.assertEqual(hosts['mongo2']['ansible_host'], '192.168.1.102')
         self.assertEqual(hosts['mongo2']['mongo_hostname'], 'mongo2.mongodb.home.arpa')
 
+    def test_data_disk_defaults_and_is_sent_to_hyperv(self):
+        del self.cfg['data_disk_gb']
+        config = lab.read_config(self.config_file())
+        self.assertEqual(config['data_disk_gb'], 20)
+        self.assertEqual(lab.host_config(config)['data_disk_gb'], 20)
+
+    def test_data_disk_size_bounds(self):
+        for bad in (5, 4096, '20'):
+            self.cfg['data_disk_gb'] = bad
+            with self.assertRaises(ValueError): lab.read_config(self.config_file())
+
+    def test_inventory_passes_data_disk_bytes_and_password_dir(self):
+        nodes = lab.pick_addresses(self.cfg, self.status())
+        self.cfg['data_disk_gb'] = 20
+        variables = lab.inventory(self.cfg, nodes, '/srv/pw')['all']['vars']
+        self.assertEqual(variables['data_disk_bytes'], 20 * 1024 ** 3)
+        self.assertEqual(variables['root_password_dir'], '/srv/pw')
+
+    def test_password_dir_beside_config(self):
+        self.assertEqual(lab.root_password_dir('/var/lib/jenkins/mongodb-hyperv/lab.json'),
+                         Path('/var/lib/jenkins/mongodb-hyperv/root-passwords'))
+
+    def test_access_report_lists_ip_user_password(self):
+        nodes = lab.pick_addresses(self.cfg, self.status())
+        folder = Path(self.tmp.name) / 'pw'
+        folder.mkdir()
+        for i, node in enumerate(lab.NODES, 1):
+            (folder / node).write_text(f'Secret{i}abc\n')
+        (folder / 'mongo3').write_text('Secret3abc salt=xyz\n')
+        report = lab.access_report(nodes, folder)
+        self.assertRegex(report, r'mongo1\s+192\.168\.1\.101\s+root\s+Secret1abc\n')
+        self.assertRegex(report, r'mongo3\s+192\.168\.1\.103\s+root\s+Secret3abc\n')
+        self.assertNotIn('salt', report)
+
+    def test_access_report_requires_passwords(self):
+        nodes = lab.pick_addresses(self.cfg, self.status())
+        with self.assertRaises(RuntimeError): lab.access_report(nodes, Path(self.tmp.name) / 'missing')
+
     def test_plan_lists_destroy_consequence(self):
         plan = {'plan': {'intent':'DESTROY', 'vm_root':r'D:\HyperV\MongoLab', 'nodes':[
             {'vm_name':'mongo-hv-mongo1','operation':'Delete','state':'Running','mac':'00155D710101'}]}}

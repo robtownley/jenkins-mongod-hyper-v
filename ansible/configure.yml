@@ -4,6 +4,16 @@
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    # A node's own name maps to 127.0.0.1 via cloud-init's template; check the others.
+    - name: Check the other replica members' names resolve to their LAN addresses
+      ansible.builtin.command:
+        argv: [getent, hosts, "{{ hostvars[item].mongo_hostname }}"]
+      loop: "{{ groups['mongodb'] | difference([inventory_hostname]) }}"
+      register: member_names
+      changed_when: false
+      failed_when: >-
+        member_names.rc != 0 or
+        member_names.stdout.split()[0] != hostvars[item].private_ip
     - name: Check required admin credentials
       ansible.builtin.assert:
         that:

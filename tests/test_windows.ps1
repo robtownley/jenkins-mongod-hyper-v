@@ -18,13 +18,14 @@ $NodeNames=@('mongo1','mongo2','mongo3')
 $script:VmRoot=Join-Path ([IO.Path]::GetTempPath()) ('hv-tests-' + [guid]::NewGuid().ToString('N'))
 $script:Cfg=[pscustomobject]@{
     macs=[pscustomobject]@{mongo1='00155D710101';mongo2='00155D710102';mongo3='00155D710103'}
-    vm_switch='LAN';memory_mb=4096;vcpus=2;disk_gb=40
+    vm_switch='LAN';memory_mb=4096;vcpus=2;disk_gb=40;data_disk_gb=20
     template_vhdx='D:\Templates\rocky.vhdx';guest_user='labadmin'
 }
 $script:Template=[pscustomobject]@{Length=1000;LastWriteTimeUtc=[datetime]'2026-01-01T00:00:00Z'}
 $script:Request=[pscustomobject]@{public_key='ssh-ed25519 AAAA'}
 $script:FakeVMs=@{}
 $script:ExtraDisk=$false
+$script:DataDisk=$true
 function Get-VM {
     [CmdletBinding()]param([string]$Name)
     if ($Name -notmatch '^mongo-hv-mongo[123]$') { throw "Unexpected VM target: $Name" }
@@ -34,6 +35,7 @@ function Get-VMHardDiskDrive {
     param($VM)
     $node=$VM.Name.Replace('mongo-hv-','')
     [pscustomobject]@{Path=(Join-Path (Join-Path $script:VmRoot $node) 'disk.vhdx')}
+    if ($script:DataDisk) { [pscustomobject]@{Path=(Join-Path (Join-Path $script:VmRoot $node) 'data.vhdx')} }
     if ($script:ExtraDisk) { [pscustomobject]@{Path='unrelated.vhdx'} }
 }
 function Get-VMNetworkAdapter {
@@ -71,13 +73,19 @@ try {
     $script:ExtraDisk=$true
     Assert-Throws { Plan-Lab DESTROY } 'Unexpected disks'
     $script:ExtraDisk=$false
+    $script:DataDisk=$false
+    Assert-True ((Plan-Lab DESTROY).plan.nodes[0].operation -eq 'Delete') 'A node without its data disk yet must still be destroyable'
+    $script:DataDisk=$true
+    $script:Cfg.data_disk_gb=30
+    Assert-Throws { Plan-Lab APPLY } 'Configuration changed'
+    $script:Cfg.data_disk_gb=20
     $script:Cfg.vcpus=4
     Assert-Throws { Plan-Lab APPLY } 'Configuration changed'
     $script:Cfg.vcpus=2
     $destroy=Plan-Lab DESTROY
     Assert-True ($destroy.plan.nodes[0].operation -eq 'Delete') 'Owned VM must be deletable'
     Assert-True (@($destroy.plan.nodes | Where-Object operation -eq 'Delete').Count -eq 1) 'Absent/unowned targets must not be included'
-    Write-Output '11 Hyper-V planning/ownership mock checks passed'
+    Write-Output '13 Hyper-V planning/ownership mock checks passed'
 } finally {
     Remove-Item -LiteralPath $script:VmRoot -Recurse -Force
 }

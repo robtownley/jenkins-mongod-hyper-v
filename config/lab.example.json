@@ -15,6 +15,7 @@
   "memory_mb": 4096,
   "vcpus": 2,
   "disk_gb": 40,
+  "data_disk_gb": 20,
   "macs": {
     "mongo1": "00155D710101",
     "mongo2": "00155D710102",

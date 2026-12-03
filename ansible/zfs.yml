@@ -1,0 +1,209 @@
+- name: Put MongoDB data on a ZFS dataset mounted at /mnt/data
+  hosts: mongodb
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    # Pinned by checksum; the package carries the OpenZFS repo files and signing keys.
+    zfs_release_url: https://zfsonlinux.org/epel/zfs-release-2-3.el9.noarch.rpm
+    zfs_release_sha256: ed453c1c908306ab239e1bd6715764b0e8ab3947c08e6c6ab020d36ed26bb202
+    zfs_release_rpm: /usr/local/src/zfs-release-2-3.el9.noarch.rpm
+    zfs_pool: mongodata
+    zfs_dataset: mongodata/data
+    zfs_mountpoint: /mnt/data
+    # MongoDB's WiredTiger cache is 1 GiB on a 4 GiB VM; keep the ARC beside it bounded.
+    zfs_arc_max_bytes: 1073741824
+  tasks:
+    - name: Install DNF config-manager
+      ansible.builtin.dnf:
+        name: dnf-plugins-core
+        state: present
+        lock_timeout: 60
+    - name: Download the pinned OpenZFS release package
+      ansible.builtin.get_url:
+        url: "{{ zfs_release_url }}"
+        dest: "{{ zfs_release_rpm }}"
+        checksum: "sha256:{{ zfs_release_sha256 }}"
+        owner: root
+        group: root
+        mode: '0644'
+        timeout: 60
+    - name: Install OpenZFS repository definitions and signing keys
+      ansible.builtin.dnf:
+        name: "{{ zfs_release_rpm }}"
+        state: present
+        # The file itself is verified by the SHA-256 above; ZFS packages are GPG-checked by the repo.
+        disable_gpg_check: true
+        lock_timeout: 60
+    - name: Read enabled repositories
+      ansible.builtin.command: dnf -q repolist --enabled
+      register: enabled_repos
+      changed_when: false
+    - name: Use prebuilt kABI-tracking kmod packages instead of DKMS
+      ansible.builtin.command: dnf config-manager --set-disabled zfs --set-enabled zfs-kmod
+      when: >-
+        (enabled_repos.stdout_lines | select('match', '^zfs-kmod\s') | list | length == 0) or
+        (enabled_repos.stdout_lines | select('match', '^zfs\s') | list | length > 0)
+      changed_when: true
+    - name: Install the ZFS kernel module and tools
+      ansible.builtin.dnf:
+        name: [kmod-zfs, zfs]
+        state: present
+        lock_timeout: 60
+    - name: Bound the ZFS ARC at module load
+      ansible.builtin.copy:
+        content: "options zfs zfs_arc_max={{ zfs_arc_max_bytes }}\n"
+        dest: /etc/modprobe.d/zfs.conf
+        owner: root
+        group: root
+        mode: '0644'
+    - name: Load the ZFS module
+      ansible.builtin.command: modprobe zfs
+      register: zfs_modprobe
+      failed_when: false
+      changed_when: false
+    - name: Reboot once into the kernel that the ZFS kmod was installed for
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+        msg: Rebooting so the ZFS kernel module matches the running kernel
+      when: zfs_modprobe.rc != 0
+    - name: Load the ZFS module after reboot
+      ansible.builtin.command: modprobe zfs
+      when: zfs_modprobe.rc != 0
+      changed_when: false
+    - name: Read the runtime ARC limit
+      ansible.builtin.slurp:
+        src: /sys/module/zfs/parameters/zfs_arc_max
+      register: arc_max
+    - name: Apply the ARC limit to the running module
+      ansible.builtin.shell: echo {{ zfs_arc_max_bytes | int }} > /sys/module/zfs/parameters/zfs_arc_max
+      when: (arc_max.content | b64decode | trim | int) != (zfs_arc_max_bytes | int)
+      changed_when: true
+    - name: Import and mount ZFS at boot
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+      loop: [zfs-import-cache.service, zfs-mount.service, zfs-zed.service, zfs-import.target, zfs.target]
+
+    - name: Check for the MongoDB pool
+      ansible.builtin.command: zpool list -H -o name {{ zfs_pool }}
+      register: pool_check
+      failed_when: false
+      changed_when: false
+    - name: Import an existing MongoDB pool that is not imported yet
+      ansible.builtin.command: zpool import -N {{ zfs_pool }}
+      when: pool_check.rc != 0
+      register: pool_import
+      failed_when: false
+      changed_when: pool_import.rc == 0
+    - name: Create the pool on the dedicated blank data disk
+      when: pool_check.rc != 0 and pool_import.rc != 0
+      block:
+        - name: Install the data disk finder
+          ansible.builtin.copy:
+            src: find_data_disk.py
+            dest: /usr/local/lib/mongodb-hyperv/find_data_disk.py
+            owner: root
+            group: root
+            mode: '0644'
+        - name: Find exactly one blank disk of the configured data disk size
+          ansible.builtin.command:
+            argv: [python3, /usr/local/lib/mongodb-hyperv/find_data_disk.py, "{{ data_disk_bytes }}"]
+          register: data_disk
+          changed_when: false
+        - name: Create the pool (refuses disks with existing labels)
+          ansible.builtin.command:
+            argv:
+              - zpool
+              - create
+              - -o
+              - ashift=12
+              - -O
+              - compression=lz4
+              - -O
+              - atime=off
+              - -O
+              - xattr=sa
+              - -O
+              - acltype=posixacl
+              - -O
+              - mountpoint=none
+              - "{{ zfs_pool }}"
+              - "{{ (data_disk.stdout | from_json).path }}"
+          changed_when: true
+
+    - name: Check for the MongoDB dataset
+      ansible.builtin.command: zfs list -H -o name {{ zfs_dataset }}
+      register: dataset_check
+      failed_when: false
+      changed_when: false
+    - name: Create the MongoDB dataset at /mnt/data
+      ansible.builtin.command:
+        argv: [zfs, create, -o, "mountpoint={{ zfs_mountpoint }}", -o, recordsize=16K, -o, logbias=latency, "{{ zfs_dataset }}"]
+      when: dataset_check.rc != 0
+      changed_when: true
+    - name: Read dataset mount state
+      ansible.builtin.command: zfs get -H -o value mountpoint,mounted {{ zfs_dataset }}
+      register: dataset_state
+      changed_when: false
+    - name: Refuse a dataset mounted somewhere other than /mnt/data
+      ansible.builtin.assert:
+        that: dataset_state.stdout_lines[0] == zfs_mountpoint
+        fail_msg: "{{ zfs_dataset }} has mountpoint {{ dataset_state.stdout_lines[0] }}; expected {{ zfs_mountpoint }}. Not changed automatically."
+    - name: Mount the dataset
+      ansible.builtin.command: zfs mount {{ zfs_dataset }}
+      when: dataset_state.stdout_lines[1] != 'yes'
+      changed_when: true
+    - name: Verify /mnt/data is a ZFS mount
+      ansible.builtin.command: findmnt -n -o FSTYPE,SOURCE {{ zfs_mountpoint }}
+      register: data_mount
+      changed_when: false
+      failed_when: data_mount.stdout.split() != ['zfs', zfs_dataset]
+
+    - name: Give MongoDB ownership of its data directory
+      ansible.builtin.file:
+        path: "{{ zfs_mountpoint }}"
+        state: directory
+        owner: mongod
+        group: mongod
+        mode: '0750'
+    - name: Read local SELinux file-context rules
+      ansible.builtin.command: semanage fcontext -l -C
+      register: local_fcontexts
+      changed_when: false
+    - name: Label /mnt/data as MongoDB data for SELinux
+      ansible.builtin.command:
+        argv: [semanage, fcontext, -a, -t, mongod_var_lib_t, '/mnt/data(/.*)?']
+      when: local_fcontexts.stdout is not search('^/mnt/data\(/\.\*\)\?\s.*mongod_var_lib_t', multiline=True)
+      changed_when: true
+    - name: Apply SELinux labels to /mnt/data
+      ansible.builtin.command:
+        argv: [restorecon, -RF, "{{ zfs_mountpoint }}"]
+      changed_when: false
+    - name: Create the mongod systemd drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/mongod.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+    - name: Start MongoDB only after ZFS has mounted /mnt/data
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/mongod.service.d/zfs-data.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by Ansible: MongoDB data lives on ZFS dataset {{ zfs_dataset }}
+          [Unit]
+          Requires=zfs-mount.service
+          After=zfs-mount.service
+          [Service]
+          # Never let mongod create a fresh database on the root filesystem.
+          ExecStartPre=/usr/bin/mountpoint -q {{ zfs_mountpoint }}
+      register: mongod_dropin
+    - name: Reload systemd units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: mongod_dropin.changed

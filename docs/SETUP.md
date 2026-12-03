@@ -163,9 +163,9 @@ sudo install -o jenkins -g jenkins -m 600 \
 sudo nano /var/lib/jenkins/mongodb-hyperv/lab.json
 ```
 
-Set actual Windows host IPv4/username, existing external switch, template and dedicated VM root paths, LAN subnet, and optional MACs. Windows paths in JSON need double backslashes as shown in the example. Keep the default key paths unless you deliberately change them.
+Set actual Windows host IPv4/username, existing external switch, template and dedicated VM root paths, LAN subnet, and optional MACs. `data_disk_gb` (default 20, optional) sizes each node's ZFS data disk for MongoDB (`/mnt/data`). Windows paths in JSON need double backslashes as shown in the example. Keep the default key paths unless you deliberately change them.
 
-Create three DHCP reservations on your router for the configured MACs. The router provides gateway/DNS and the guests still use DHCP. The subnet in `address_network` must match those leases and be reachable from the Jenkins VM. Guests require outbound internet access to Rocky mirrors, MongoDB repositories and GitHub for the official SELinux policy.
+Create three DHCP reservations on your router for the configured MACs. The router provides gateway/DNS and the guests still use DHCP. The subnet in `address_network` must match those leases and be reachable from the Jenkins VM. Guests require outbound internet access to Rocky mirrors, MongoDB repositories, GitHub for the official SELinux policy, and `zfsonlinux.org` / `download.zfsonlinux.org` for OpenZFS packages.
 
 ## 7. Jenkins credentials/job
 
@@ -180,6 +180,6 @@ These are MongoDB users/secrets, separate from the Windows SSH account and Linux
 
 Create a **new** Pipeline job, e.g. `mongodb-hyperv-lab`, Pipeline script from SCM → your new Git repository → branch `*/main` → Script Path `Jenkinsfile`. Run it only on the existing Linux Jenkins runner containing these tools/config/keys. With multiple Jenkins agents, change `agent any` to the label of that runner.
 
-Run PLAN first. Expect only `mongo-hv-mongo1/2/3: Create`. APPLY repeats the plan, asks for review, copies disks/seeds, starts VMs, polls for DHCP/KVP (up to 15 minutes, with MAC-verified local ARP fallback), repairs the recognized legacy KVP/cloud-init failure if present, then runs MongoDB Ansible configuration and replication checks. It does not reboot or stop the Windows host/Jenkins VM.
+Run PLAN first. Expect only `mongo-hv-mongo1/2/3: Create`. APPLY repeats the plan, asks for review, copies disks/seeds, starts VMs, polls for DHCP/KVP (up to 15 minutes, with MAC-verified local ARP fallback), repairs the recognized legacy KVP/cloud-init failure if present, builds the ZFS data pool at `/mnt/data`, then runs MongoDB Ansible configuration and replication checks. It then enables root password SSH and the last stage, **Access details**, prints each node's IP address, username (`root`) and password in the console log. A guest may reboot once if the ZFS kernel module needs a newer kernel. It does not reboot or stop the Windows host/Jenkins VM.
 
 For repeated APPLY, expect Keep operations; the same VM data is preserved. DESTROY requires its own plan/review and powers off/deletes the three owned VM directories, including data. Root ownership marker and shared template remain. The AWS project and its state are not contacted.

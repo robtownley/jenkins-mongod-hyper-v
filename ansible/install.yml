@@ -163,6 +163,9 @@
           when: firewall_runtime.rc == 1
           changed_when: true
 
+- name: Prepare ZFS storage for MongoDB data
+  ansible.builtin.import_playbook: zfs.yml
+
 - name: Configure and restart members one at a time
   hosts: mongodb
   become: true
@@ -176,14 +179,19 @@
           - lookup('env', 'MONGO_KEYFILE') is match('^[A-Za-z0-9+/=]{6,1024}$')
         fail_msg: Use the same single-line base64 key on every run.
       no_log: true
-    - name: Prepare standard RPM data and log paths
+    - name: Require MongoDB data on the ZFS dataset
+      ansible.builtin.command: findmnt -n -o FSTYPE /mnt/data
+      register: data_fstype
+      changed_when: false
+      failed_when: data_fstype.stdout | trim != 'zfs'
+    - name: Prepare data (ZFS), key and log paths
       ansible.builtin.file:
         path: "{{ item }}"
         state: directory
         owner: mongod
         group: mongod
         mode: '0750'
-      loop: [/var/lib/mongo, /var/log/mongodb]
+      loop: [/mnt/data, /var/lib/mongo, /var/log/mongodb]
     - name: Prepare private key directory inside SELinux-labelled data path
       ansible.builtin.file:
         path: /var/lib/mongo/internal-auth
@@ -210,7 +218,7 @@
       notify: Restart MongoDB
     - name: Restore default SELinux labels for RPM paths and private key
       ansible.builtin.command:
-        argv: [restorecon, -RF, /var/lib/mongo, /var/log/mongodb, /etc/mongod.conf, /usr/bin/mongod, /usr/lib/systemd/system/mongod.service]
+        argv: [restorecon, -RF, /mnt/data, /var/lib/mongo, /var/log/mongodb, /etc/mongod.conf, /usr/bin/mongod, /usr/lib/systemd/system/mongod.service]
       changed_when: false
     - name: Apply configuration
       ansible.builtin.meta: flush_handlers
@@ -234,6 +242,13 @@
         - name: Show MongoDB service journal
           ansible.builtin.debug:
             var: startup_journal.stdout_lines
+        - name: Read recent SELinux denials for mongod
+          ansible.builtin.shell: timeout 20s ausearch -m AVC -c mongod -ts recent || true
+          register: mongod_avc
+          changed_when: false
+        - name: Show recent SELinux denials for mongod
+          ansible.builtin.debug:
+            var: mongod_avc.stdout_lines
         - name: Stop because MongoDB did not start
           ansible.builtin.fail:
             msg: MongoDB is not listening; review the service journal above.

@@ -40,11 +40,14 @@
       ansible.builtin.command: dnf -q repolist --enabled
       register: enabled_repos
       changed_when: false
-    - name: Use prebuilt kABI-tracking kmod packages instead of DKMS
-      ansible.builtin.command: dnf config-manager --set-disabled zfs --set-enabled zfs-kmod
-      when: >-
-        (enabled_repos.stdout_lines | select('match', '^zfs-kmod\s') | list | length == 0) or
-        (enabled_repos.stdout_lines | select('match', '^zfs\s') | list | length > 0)
+    # dnf config-manager accepts only one of --set-disabled / --set-enabled per call.
+    - name: Disable the DKMS ZFS repository
+      ansible.builtin.command: dnf config-manager --set-disabled zfs
+      when: enabled_repos.stdout_lines | select('match', '^zfs\s') | list | length > 0
+      changed_when: true
+    - name: Enable the prebuilt kABI-tracking kmod ZFS repository
+      ansible.builtin.command: dnf config-manager --set-enabled zfs-kmod
+      when: enabled_repos.stdout_lines | select('match', '^zfs-kmod\s') | list | length == 0
       changed_when: true
     - name: Install the ZFS kernel module and tools
       ansible.builtin.dnf:
